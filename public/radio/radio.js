@@ -1,4 +1,7 @@
-const socket = io();
+const MEDIEVAL = new URLSearchParams(location.search).get("station") === "medieval";
+
+// Hidden station plays locally: no socket, no server state machine.
+const socket = MEDIEVAL ? { on() {}, emit() {} } : io();
 const audio = new Audio();
 
 const titleEl = document.getElementById("track-title");
@@ -9,10 +12,97 @@ let started = false;
 let endedEmitted = false;
 audio.volume = 0.75;
 
+// --- Hidden medieval station ---
+let medievalTracks = [];
+let medievalQueue = [];
+let medievalTimer = null;
+let medievalActive = false;
+
+function shuffle(list) {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function setupMedievalUi() {
+  document.title = "Rádio Medieval";
+  document.querySelector(".overlay-sub").textContent = "RÁDIO MEDIEVAL";
+  document.querySelector(".dj-name").textContent = "O Trovador";
+
+  const list = document.querySelector(".options");
+  const deltaInput = list.querySelector("input");
+  deltaInput.checked = false;
+  deltaInput.id = "station-delta";
+  deltaInput.nextElementSibling.htmlFor = "station-delta";
+  deltaInput.addEventListener("change", () => {
+    location.href = "/radio";
+  });
+
+  const li = document.createElement("li");
+  li.innerHTML =
+    '<input type="checkbox" id="station-medieval" checked>' +
+    '<label for="station-medieval">Rádio Medieval</label>';
+  list.insertBefore(li, list.querySelector(".disabled"));
+
+  li.querySelector("input").addEventListener("change", (e) => {
+    if (!e.target.checked) location.href = "/radio";
+  });
+}
+
+async function startMedieval() {
+  try {
+    const response = await fetch("/api/radio/medieval");
+    const data = await response.json();
+    medievalTracks = data.tracks || [];
+  } catch (err) {
+    console.warn("[RADIO] Could not load medieval playlist:", err.message);
+    medievalTracks = [];
+  }
+
+  if (medievalTracks.length === 0) {
+    titleEl.textContent = "Aguardando...";
+    console.warn("[RADIO] Medieval playlist is empty — add audio to public/radio/music-medieval/");
+    return;
+  }
+
+  medievalActive = true;
+  medievalQueue = shuffle(medievalTracks);
+  nextMedieval();
+}
+
+function nextMedieval() {
+  if (medievalQueue.length === 0) medievalQueue = shuffle(medievalTracks);
+  const track = medievalQueue.shift();
+
+  clearTimeout(medievalTimer);
+  titleEl.textContent = track.title;
+  typeEl.textContent = "";
+  endedEmitted = false;
+  audio.src = track.filePath;
+  audio.load();
+  audio.play().catch((err) => {
+    console.warn("[RADIO] Could not play medieval track:", err.message);
+  });
+  medievalTimer = setTimeout(() => {
+    console.log("[RADIO] Fallback fired for medieval track");
+    audio.pause();
+    nextMedieval();
+  }, 240000);
+}
+
+if (MEDIEVAL) setupMedievalUi();
+
 // --- Click to Start ---
 overlay.addEventListener("click", () => {
   started = true;
   overlay.classList.add("hidden");
+  if (MEDIEVAL) {
+    startMedieval();
+    return;
+  }
   socket.emit("radio:clientReady");
   if (window._pendingTrack) {
     playTrack(window._pendingTrack);
@@ -47,6 +137,7 @@ function playTrack(track) {
 
 // --- Emit track ended (with dedup) ---
 function emitTrackEnded() {
+  if (MEDIEVAL) return;
   if (endedEmitted) return;
   endedEmitted = true;
   console.log("[RADIO] Track ended, notifying server");
@@ -56,6 +147,11 @@ function emitTrackEnded() {
 // --- Audio events ---
 audio.addEventListener("ended", () => {
   console.log("[RADIO] 'ended' event fired");
+  if (medievalActive) {
+    clearTimeout(medievalTimer);
+    nextMedieval();
+    return;
+  }
   emitTrackEnded();
 });
 

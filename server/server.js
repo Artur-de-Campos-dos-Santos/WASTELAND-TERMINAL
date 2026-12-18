@@ -31,6 +31,7 @@ app.use("/api", require("./routes/session"));
 app.use("/api/export", require("./routes/export"));
 app.use("/api/quests", require("./routes/quests"));
 app.use("/api/config", require("./routes/config"));
+app.use("/api/radio", require("./routes/radio"));
 
 // Serve pages
 app.get("/player/:id", (req, res) => {
