@@ -1,7 +1,10 @@
-const MEDIEVAL = new URLSearchParams(location.search).get("station") === "medieval";
+const stationParam = new URLSearchParams(location.search).get("station");
+const MEDIEVAL = stationParam === "medieval";
+const VELIKAYA = stationParam === "velikaya";
+const HIDDEN = MEDIEVAL || VELIKAYA;
 
-// Hidden station plays locally: no socket, no server state machine.
-const socket = MEDIEVAL ? { on() {}, emit() {} } : io();
+// Hidden stations play locally: no socket, no server state machine.
+const socket = HIDDEN ? { on() {}, emit() {} } : io();
 const audio = new Audio();
 
 const titleEl = document.getElementById("track-title");
@@ -27,10 +30,10 @@ function shuffle(list) {
   return a;
 }
 
-function setupMedievalUi() {
-  document.title = "Rádio Medieval";
-  document.querySelector(".overlay-sub").textContent = "RÁDIO MEDIEVAL";
-  document.querySelector(".dj-name").textContent = "O Trovador";
+function setupHiddenUi(id, name, overlaySub, djName) {
+  document.title = name;
+  document.querySelector(".overlay-sub").textContent = overlaySub;
+  document.querySelector(".dj-name").textContent = djName;
 
   const list = document.querySelector(".options");
   const deltaInput = list.querySelector("input");
@@ -43,13 +46,21 @@ function setupMedievalUi() {
 
   const li = document.createElement("li");
   li.innerHTML =
-    '<input type="checkbox" id="station-medieval" checked>' +
-    '<label for="station-medieval">Rádio Medieval</label>';
+    `<input type="checkbox" id="station-${id}" checked>` +
+    `<label for="station-${id}">${name}</label>`;
   list.insertBefore(li, list.querySelector(".disabled"));
 
   li.querySelector("input").addEventListener("change", (e) => {
     if (!e.target.checked) location.href = "/radio";
   });
+}
+
+function setupVelikayaUi() {
+  setupHiddenUi("velikaya", "Radio Великая Родина", "RADIO ВЕЛИКАЯ РОДИНА", "Yefim");
+  document.querySelector(".overlay-text").textContent = "НАЖМИТЕ, ЧТОБЫ ВКЛЮЧИТЬ";
+  document.querySelector(".track-label").textContent = "СЕЙЧАС ИГРАЕТ:";
+  titleEl.textContent = "Ожидание...";
+  typeEl.textContent = "";
 }
 
 async function startMedieval() {
@@ -93,7 +104,153 @@ function nextMedieval() {
   }, 240000);
 }
 
-if (MEDIEVAL) setupMedievalUi();
+// --- Hidden velikaya station ---
+let velikayaTracks = [];
+let velikayaFlavors = [];
+let velikayaQueue = [];
+let velikayaPendingSong = null;
+let velikayaPhase = "";
+let velikayaTimer = null;
+let velikayaActive = false;
+let velikayaRadio = null;
+
+// Radio character: narrower band, lower output, faint static/crackle.
+function makeStaticBuffer(ctx) {
+  const length = ctx.sampleRate * 2;
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) {
+    data[i] = (Math.random() * 2 - 1) * 0.5;
+    if (Math.random() < 0.0002) data[i] = (Math.random() * 2 - 1) * 3;
+  }
+  return buffer;
+}
+
+function setupVelikayaRadio() {
+  if (velikayaRadio) {
+    velikayaRadio.resume().catch(() => {});
+    return;
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+
+  const ctx = new AudioCtx();
+  const source = ctx.createMediaElementSource(audio);
+
+  const highpass = ctx.createBiquadFilter();
+  highpass.type = "highpass";
+  highpass.frequency.value = 150;
+
+  const lowpass = ctx.createBiquadFilter();
+  lowpass.type = "lowpass";
+  lowpass.frequency.value = 4500;
+  lowpass.Q.value = 0.7;
+
+  const presence = ctx.createBiquadFilter();
+  presence.type = "peaking";
+  presence.frequency.value = 1800;
+  presence.Q.value = 0.9;
+  presence.gain.value = 3;
+
+  const output = ctx.createGain();
+  output.gain.value = 0.45;
+
+  source.connect(highpass).connect(lowpass).connect(presence).connect(output);
+  output.connect(ctx.destination);
+
+  const noise = ctx.createBufferSource();
+  noise.buffer = makeStaticBuffer(ctx);
+  noise.loop = true;
+  const noiseFilter = ctx.createBiquadFilter();
+  noiseFilter.type = "bandpass";
+  noiseFilter.frequency.value = 2400;
+  noiseFilter.Q.value = 0.5;
+  const noiseGain = ctx.createGain();
+  noiseGain.gain.value = 0.0025;
+  noise.connect(noiseFilter).connect(noiseGain).connect(ctx.destination);
+  noise.start();
+
+  velikayaRadio = ctx;
+  ctx.resume().catch(() => {});
+}
+
+async function startVelikaya() {
+  try {
+    const response = await fetch("/api/radio/velikaya");
+    const data = await response.json();
+    velikayaTracks = data.tracks || [];
+    velikayaFlavors = data.flavors || [];
+  } catch (err) {
+    console.warn("[RADIO] Could not load velikaya playlist:", err.message);
+    velikayaTracks = [];
+  }
+
+  if (velikayaTracks.length === 0) {
+    titleEl.textContent = "Ожидание...";
+    console.warn("[RADIO] Velikaya playlist is empty — add audio to public/radio/velikaya/music/");
+    return;
+  }
+
+  velikayaActive = true;
+  velikayaQueue = shuffle(velikayaTracks);
+  nextVelikaya();
+}
+
+function playVelikayaTrack(title, type, filePath, timeoutMs) {
+  clearTimeout(velikayaTimer);
+  titleEl.textContent = title;
+  typeEl.textContent = type;
+  endedEmitted = false;
+  audio.src = filePath;
+  audio.load();
+  audio.play().catch((err) => {
+    console.warn("[RADIO] Could not play velikaya track:", err.message);
+  });
+  velikayaTimer = setTimeout(() => {
+    console.log("[RADIO] Fallback fired for velikaya track");
+    audio.pause();
+    onVelikayaEnded();
+  }, timeoutMs);
+}
+
+function playVelikayaSong(song) {
+  velikayaPhase = "song";
+  playVelikayaTrack(song.title, "", song.filePath, 240000);
+}
+
+function nextVelikaya() {
+  if (velikayaQueue.length === 0) velikayaQueue = shuffle(velikayaTracks);
+  const song = velikayaQueue.shift();
+
+  if (song.flavorPath && Math.random() < 0.3) {
+    velikayaPendingSong = song;
+    velikayaPhase = "intro";
+    playVelikayaTrack("Yefim", "[ КОММЕНТАРИЙ ]", song.flavorPath, 45000);
+    return;
+  }
+  playVelikayaSong(song);
+}
+
+function onVelikayaEnded() {
+  clearTimeout(velikayaTimer);
+  if (velikayaPhase === "intro") {
+    const song = velikayaPendingSong;
+    velikayaPendingSong = null;
+    if (song) playVelikayaSong(song);
+    else nextVelikaya();
+    return;
+  }
+  if (velikayaPhase === "song" && velikayaFlavors.length > 0 && Math.random() < 0.15) {
+    velikayaPhase = "flavor";
+    const filePath = velikayaFlavors[Math.floor(Math.random() * velikayaFlavors.length)];
+    playVelikayaTrack("Yefim", "[ КОММЕНТАРИЙ ]", filePath, 45000);
+    return;
+  }
+  nextVelikaya();
+}
+
+if (MEDIEVAL) setupHiddenUi("medieval", "Rádio Medieval", "RÁDIO MEDIEVAL", "O Trovador");
+if (VELIKAYA) setupVelikayaUi();
 
 // --- Click to Start ---
 overlay.addEventListener("click", () => {
@@ -101,6 +258,11 @@ overlay.addEventListener("click", () => {
   overlay.classList.add("hidden");
   if (MEDIEVAL) {
     startMedieval();
+    return;
+  }
+  if (VELIKAYA) {
+    setupVelikayaRadio();
+    startVelikaya();
     return;
   }
   socket.emit("radio:clientReady");
@@ -137,7 +299,7 @@ function playTrack(track) {
 
 // --- Emit track ended (with dedup) ---
 function emitTrackEnded() {
-  if (MEDIEVAL) return;
+  if (HIDDEN) return;
   if (endedEmitted) return;
   endedEmitted = true;
   console.log("[RADIO] Track ended, notifying server");
@@ -150,6 +312,10 @@ audio.addEventListener("ended", () => {
   if (medievalActive) {
     clearTimeout(medievalTimer);
     nextMedieval();
+    return;
+  }
+  if (velikayaActive) {
+    onVelikayaEnded();
     return;
   }
   emitTrackEnded();
